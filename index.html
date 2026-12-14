@@ -196,7 +196,8 @@ background:radial-gradient(120% 70% at 50% 0%,rgba(255,255,255,.55),transparent 
 .note{color:var(--muted);font-size:14px;text-align:center;margin:10px 0 0}
 .note a{color:#fff}
 </style>
-<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"></script>
 </head>
 <body>
@@ -379,7 +380,7 @@ const D=[
 const PC=['#ffffff','#ff3448','#ffd000','#29c5ff'];
 const PAL=[["#ff3b4f","♥"],["#ffd000","★"],["#2ee86f","♣"],["#29c5ff","☀"],["#9b5cff","♦"],["#ff8a00","▲"],["#00e5c7","●"],["#ff4fb8","✿"],["#a6f000","♠"],["#7d95ff","☾"],["#ffb3c7","⚡"],["#4f6bff","♪"],["#ff6f4f","■"],["#d9b38c","✚"],["#e08bff","◆"]];
 const ONLINE_URL='https://sandrostr.github.io/stilmittel-memory/';
-const PRE='stilmemo-v1-';
+const FB_URL='https://stilmittel-memory-default-rtdb.europe-west1.firebasedatabase.app';
 const $=id=>document.getElementById(id);
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const shuffle=a=>{for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]]}return a};
@@ -387,23 +388,35 @@ const fmt=s=>Math.floor(s/60)+':'+String(s%60).padStart(2,'0');
 const MODES={e:'Normal',d:'Schwer',x:'Profi'};
 const SCREENS=['home','wiz','onl','join','lobby','game'];
 const show=id=>{SCREENS.forEach(x=>$(x).hidden=x!==id);window.scrollTo(0,0)};
-const toast=t=>{const el=$('toast');el.textContent=t;el.classList.add('on');clearTimeout(toast.h);toast.h=setTimeout(()=>el.classList.remove('on'),2200)};
-const store={get(k){try{return localStorage.getItem(k)}catch(e){return null}},set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
+const toast=t=>{const el=$('toast');el.textContent=t;el.classList.add('on');clearTimeout(toast.h);toast.h=setTimeout(()=>el.classList.remove('on'),2400)};
+const store={get(k){try{return localStorage.getItem(k)}catch(e){return null}},set(k,v){try{localStorage.setItem(k,v)}catch(e){}},del(k){try{localStorage.removeItem(k)}catch(e){}}};
+const rid=n=>Array.from(crypto.getRandomValues(new Uint8Array(n)),b=>'abcdefghijkmnpqrstuvwxyz23456789'[b%32]).join('');
 
 const cfg={mode:'e',n:8,count:2,names:['Spieler 1','Spieler 2','Spieler 3','Spieler 4'],hint:true,rounds:3,me:store.get('stilmemo-name')||''};
-let S=null;          // Spielstand
-let net=null;        // {role,peer,conns,me,code}
-let lobby=null;      // {players:[{name}],cfg,code}
+let S=null;        // aktueller Spielstand (lokal oder aus der Datenbank)
+let ON=null;       // Online-Sitzung: {code,pid,ref,L}
 let wizKind='local';
-let clockOff=0;
 
-/* ---------- Online-Verfügbarkeit ---------- */
-const sandboxed=/claude\.ai|claudeusercontent|anthropic/.test(location.hostname)||typeof Peer==='undefined';
-if(sandboxed&&ONLINE_URL.startsWith('http')){
-  const a=document.createElement('a');a.className='ghost big';a.href=ONLINE_URL;a.target='_blank';a.rel='noopener';a.id='online';a.textContent='Online spielen';
-  $('online').replaceWith(a);
-  const n=$('onNote');n.hidden=false;n.textContent='Öffnet das Spiel im Browser, dort kannst du eine Lobby erstellen.';
+/* ---------- Online verfügbar? ---------- */
+const hasFb=typeof firebase!=='undefined'&&/^https:\/\//.test(FB_URL);
+const sandboxed=/claude\.ai|claudeusercontent|anthropic/.test(location.hostname);
+const canOnline=hasFb&&!sandboxed;
+if(!canOnline){
+  if(sandboxed&&ONLINE_URL.startsWith('http')){
+    const a=document.createElement('a');a.className='ghost big';a.href=ONLINE_URL;a.target='_blank';a.rel='noopener';a.id='online';a.textContent='Online spielen';
+    $('online').replaceWith(a);
+    const n=$('onNote');n.hidden=false;n.textContent='Öffnet das Spiel im Browser, dort kannst du eine Lobby erstellen.';
+  }else{$('online').addEventListener('click',()=>toast('Online ist gerade nicht verfügbar.'))}
+}else $('online').addEventListener('click',()=>show('onl'));
+let db=null,srvOff=0;
+function fb(){
+  if(db)return db;
+  firebase.initializeApp({databaseURL:FB_URL});
+  db=firebase.database();
+  db.ref('.info/serverTimeOffset').on('value',s=>{srvOff=s.val()||0});
+  return db;
 }
+const now=()=>Date.now()+srvOff;
 
 /* ---------- Assistent ---------- */
 const STEPS=[
@@ -412,11 +425,11 @@ const STEPS=[
  {k:'count',t:'Wer spielt mit?',q:'Gebt eure beiden Namen ein. Ihr reicht das Gerät weiter.',names:1,only:'local'},
  {k:'me',t:'Dein Name',q:'So sehen dich die anderen in der Lobby.',input:1,only:'host'},
  {k:'hint',t:'Farbhilfe',q:'Paare haben dieselbe Farbe und dasselbe Symbol. Wann sollen sie sichtbar sein?',o:[[true,'Sofort','Beim Umdrehen sichtbar, leichter'],[false,'Erst bei Treffer','Erst nach dem Fund, schwerer']]},
- {k:'rounds',t:'Wie viele Runden?',q:'Wer eine Runde gewinnt, bekommt +1 ★ im Scoreboard.',num:1,o:[[3,'3'],[5,'5'],[7,'7']],multi:1},
+ {k:'rounds',t:'Wie viele Runden?',q:'Wer eine Runde gewinnt, bekommt +1 ★ im Scoreboard.',num:1,o:[[3,'3'],[5,'5'],[7,'7']]},
  {k:'sum',t:'Alles bereit?',q:'Das sind eure Einstellungen.'}
 ];
 let si=0;
-const steps=()=>STEPS.filter(s=>(!s.only||s.only===wizKind)&&(!s.multi||wizKind==='host'||cfg.count>1));
+const steps=()=>STEPS.filter(s=>!s.only||s.only===wizKind);
 function renderStep(){
   const st=steps(),s=st[si];
   $('dots').innerHTML=st.map((_,i)=>`<i class="${i<=si?'on':''}"></i>`).join('');
@@ -426,15 +439,14 @@ function renderStep(){
   if(s.input)h+=`<div class="names"><div class="prow" style="--pc:${PC[0]}"><i></i><input id="wMe" maxlength="16" value="${esc(cfg.me)}" placeholder="Dein Name" aria-label="Dein Name"></div></div><p class="err" id="wErr"></p>`;
   if(s.k==='sum'){
     const rows=[['Schwierigkeit',MODES[cfg.mode]],['Paare',cfg.n]];
-    if(wizKind==='local')rows.push(['Spieler',cfg.names.slice(0,cfg.count).map(n=>n.trim()||'?').join(', ')]);
-    else rows.push(['Host',cfg.me.trim()]);
-    rows.push(['Farbhilfe',cfg.hint?'Sofort':'Erst bei Treffer']);
-    if(wizKind==='host'||cfg.count>1)rows.push(['Runden',cfg.rounds]);
-    h+='<div class="sum">'+rows.map(r=>`<div><span>${r[0]}</span><b>${esc(r[1])}</b></div>`).join('')+'</div>';
+    rows.push(wizKind==='local'?['Spieler',cfg.names.slice(0,cfg.count).map(n=>n.trim()||'?').join(', ')]:['Host',cfg.me.trim()]);
+    rows.push(['Farbhilfe',cfg.hint?'Sofort':'Erst bei Treffer'],['Runden',cfg.rounds]);
+    h+='<div class="sum">'+rows.map(r=>`<div><span>${r[0]}</span><b>${esc(r[1])}</b></div>`).join('')+'</div><p class="err" id="wErr"></p>';
   }
   $('step').innerHTML=h;
   $('back').textContent=si?'Zurück':(wizKind==='host'?'Abbrechen':'Startseite');
   $('next').textContent=s.k==='sum'?(wizKind==='host'?'Lobby erstellen':'Los geht’s!'):'Weiter';
+  $('next').disabled=false;
   if(s.input)setTimeout(()=>{const m=$('wMe');m&&m.focus()},50);
 }
 $('step').addEventListener('click',e=>{
@@ -450,88 +462,112 @@ $('next').addEventListener('click',()=>{
   if(s.input&&!cfg.me.trim()){$('wErr').textContent='Bitte gib einen Namen ein.';return}
   if(si<st.length-1){si++;renderStep();return}
   if(wizKind==='host'){store.set('stilmemo-name',cfg.me.trim());createLobby()}
-  else{S=newState(cfg,cfg.names.slice(0,cfg.count).map((n,i)=>n.trim()||'Spieler '+(i+1)));net=null;commit()}
+  else{ON=null;S=newMatch(cfg,cfg.names.slice(0,cfg.count).map((n,i)=>({name:n.trim()||'Spieler '+(i+1)})),Date.now());render()}
 });
 $('play').addEventListener('click',()=>{wizKind='local';si=0;renderStep();show('wiz')});
-if(!sandboxed)$('online').addEventListener('click',()=>show('onl'));
 $('oCreate').addEventListener('click',()=>{wizKind='host';si=0;renderStep();show('wiz')});
 $('oJoin').addEventListener('click',()=>openJoin(''));
 document.querySelectorAll('[data-home]').forEach(b=>b.addEventListener('click',()=>show('home')));
 
-/* ---------- Spiel-Logik (läuft lokal oder beim Host) ---------- */
+/* ---------- Spiel-Logik (reine Funktionen auf einem Spielstand) ---------- */
 const bestKey=c=>'stilmemo2-'+c.mode+'-'+c.n;
-function newState(c,names){
-  const st={cfg:{mode:c.mode,n:c.n,hint:c.hint,rounds:names.length>1?c.rounds:1},players:names.map(n=>({name:n,on:true})),round:1,
-    wins:names.map(()=>0),totals:names.map(()=>0),online:!!net};
-  newRound(st);return st;
+function newMatch(c,players,t){
+  const st={cfg:{mode:c.mode,n:c.n,hint:!!c.hint,rounds:players.length>1?c.rounds:1},
+    players:players.map(p=>({name:p.name,pid:p.pid||'',on:true})),round:1,
+    wins:players.map(()=>0),totals:players.map(()=>0)};
+  newRound(st,t);return st;
 }
-function newRound(st){
+function newRound(st,t){
   const pick=shuffle(D.slice()).slice(0,st.cfg.n),pal=shuffle(PAL.slice());
   st.cards=shuffle(pick.flatMap((d,i)=>{const o=st.cfg.mode==='x'?(Math.random()<.5?'e':'d'):st.cfg.mode;return [{id:i,k:'t',d,p:pal[i]},{id:i,k:o,d,p:pal[i]}]}));
-  st.rid=Math.random().toString(36).slice(2);st.phase='play';st.up=[];st.done={};st.pending=false;st.moves=0;st.found=0;st.logs=[];
-  st.score=st.players.map(()=>0);st.t0=0;st.tEnd=0;st.res=null;
-  st.cur=nextOn(st,(st.round-1+st.players.length-1)%st.players.length);
+  st.rid=rid(8);st.phase='play';st.up=[];st.done={};st.pending=false;st.pendAt=0;st.moves=0;st.found=0;st.logs=[];
+  st.score=st.players.map(()=>0);st.t0=0;st.tEnd=0;st.res={rw:[-1],s:0};
+  st.cur=nextOn(st,(st.round-2+st.players.length*2)%st.players.length);
   st.msg=st.players.length>1?st.players[st.cur].name+' beginnt Runde '+st.round+'.':'';
 }
 function nextOn(st,from){
   for(let k=1;k<=st.players.length;k++){const i=(from+k)%st.players.length;if(st.players[i].on)return i}
-  return from;
+  return (from+1)%st.players.length;
 }
-let autoCont=null;
-function act(p,a,i){
-  if(!S)return;
-  if((a==='next'||a==='again')&&p!==0&&net)return;
-  if(a==='next'&&S.phase==='roundEnd'){S.round++;newRound(S);return commit()}
-  if(a==='again'&&(S.phase==='final'||S.phase==='solo')){
-    const names=S.players.filter(x=>x.on).map(x=>x.name);S=newState(S.cfg,names);return commit()}
-  if(S.phase!=='play'||p!==S.cur||S.found===S.cfg.n)return;
-  if(S.pending){if(a==='cont'||a==='flip')closePending();return commit()}
-  if(a!=='flip')return;
-  if(S.up.includes(i)||S.done[i]!=null||i<0||i>=S.cards.length)return;
-  if(!S.t0)S.t0=Date.now();
-  S.up.push(i);
-  if(S.up.length===2){
-    S.moves++;const [x,y]=S.up;
-    if(S.cards[x].id===S.cards[y].id){
-      S.done[x]=S.done[y]=S.cur;S.up=[];S.found++;S.score[S.cur]++;S.totals[S.cur]++;S.logs.unshift(S.cards[x].d);
-      S.msg=S.players.length>1?'Treffer! '+S.players[S.cur].name+' darf nochmal.':'Treffer!';
-      if(S.found===S.cfg.n){S.tEnd=Date.now();commit();setTimeout(finishRound,800);return}
+function closePending(st){
+  st.up=[];st.pending=false;st.pendAt=0;st.cur=nextOn(st,st.cur);
+  st.msg=st.players.length>1?st.players[st.cur].name+' ist dran.':'';
+}
+/* liefert true, wenn sich der Stand geändert hat */
+function act(st,p,a,i,t){
+  if(a==='next'){if(st.phase!=='roundEnd')return false;st.round++;newRound(st,t);return true}
+  if(a==='again'){
+    if(st.phase!=='final'&&st.phase!=='solo')return false;
+    const keep=st.players.filter(x=>x.on);const n=newMatch(st.cfg,keep.length?keep:st.players,t);
+    Object.keys(st).forEach(k=>delete st[k]);Object.assign(st,n);return true;
+  }
+  if(a==='skip'){ // Spieler, der offline ist oder zu lange braucht, überspringen
+    if(st.phase!=='play')return false;
+    if(st.pending){closePending(st);return true}
+    if(!st.players[st.cur].on){st.up=[];st.cur=nextOn(st,st.cur);st.msg=st.players[st.cur].name+' ist dran.';return true}
+    return false;
+  }
+  if(st.phase!=='play'||p!==st.cur||st.found===st.cfg.n)return false;
+  if(st.pending){closePending(st);return true}
+  if(a!=='flip')return false;
+  if(!(i>=0&&i<st.cards.length)||st.up.includes(i)||st.done[i]!=null)return false;
+  if(!st.t0)st.t0=t;
+  st.up.push(i);
+  if(st.up.length===2){
+    st.moves++;const [x,y]=st.up;
+    if(st.cards[x].id===st.cards[y].id){
+      st.done[x]=st.done[y]=st.cur;st.up=[];st.found++;st.score[st.cur]++;st.totals[st.cur]++;st.logs.unshift(st.cards[x].d);
+      st.msg=st.players.length>1?'Treffer! '+st.players[st.cur].name+' darf nochmal.':'Treffer!';
+      if(st.found===st.cfg.n){st.tEnd=t;finishRound(st)}
     }else{
-      S.pending=true;
-      S.msg=S.players.length>1?'Kein Paar. '+S.players[S.cur].name+' tippt irgendwo hin, dann ist der Nächste dran.':'Kein Paar. Lies dir die Karten durch und tippe dann irgendwo hin.';
-      if(net){clearTimeout(autoCont);const r=S.rid,m=S.moves;autoCont=setTimeout(()=>{if(S&&S.rid===r&&S.moves===m&&S.pending){closePending();commit()}},12000)}
+      st.pending=true;st.pendAt=t;
+      st.msg=st.players.length>1?'Kein Paar. '+st.players[st.cur].name+' tippt irgendwo hin, dann ist der Nächste dran.':'Kein Paar. Lies dir die Karten durch und tippe dann irgendwo hin.';
     }
   }
-  commit();
+  return true;
 }
-function closePending(){
-  S.up=[];S.pending=false;S.cur=nextOn(S,S.cur);
-  S.msg=S.players.length>1?S.players[S.cur].name+' ist dran.':'';
-}
-function finishRound(){
-  if(!S||S.phase!=='play')return;
-  const s=Math.round((S.tEnd-S.t0)/1000);
-  if(S.players.length===1){
-    let b=null;try{b=JSON.parse(store.get(bestKey(S.cfg)))}catch(e){}
-    const rec=!b||S.moves<b.m;if(rec)store.set(bestKey(S.cfg),JSON.stringify({m:S.moves,s}));
-    S.res={s,rec,best:b&&b.m};S.phase='solo';return commit();
+function finishRound(st){
+  const s=Math.round((st.tEnd-st.t0)/1000);
+  if(st.players.length===1){
+    let b=null;try{b=JSON.parse(store.get(bestKey(st.cfg)))}catch(e){}
+    const rec=!b||st.moves<b.m;if(rec)store.set(bestKey(st.cfg),JSON.stringify({m:st.moves,s}));
+    st.res={rw:[0],s,rec,best:b?b.m:0};st.phase='solo';return;
   }
-  const top=Math.max(...S.score),rw=S.players.map((_,i)=>i).filter(i=>S.score[i]===top&&S.players[i].on);
-  rw.forEach(i=>S.wins[i]++);
-  S.res={rw,s};S.phase=S.round<S.cfg.rounds?'roundEnd':'final';commit();
+  const top=Math.max(...st.score);
+  const rw=st.players.map((_,i)=>i).filter(i=>st.score[i]===top);
+  rw.forEach(i=>st.wins[i]++);
+  st.res={rw,s};st.phase=st.round<st.cfg.rounds?'roundEnd':'final';
 }
-function commit(){
-  render();
-  if(net&&net.role==='host')broadcast({t:'state',S,now:Date.now()});
+/* Firebase speichert keine leeren Listen und macht aus Zahl-Schlüsseln Listen: wieder herstellen */
+function norm(st){
+  if(!st)return null;
+  const arr=v=>Array.isArray(v)?v:v&&typeof v==='object'?Object.keys(v).sort((a,b)=>a-b).map(k=>v[k]):[];
+  st.players=arr(st.players);st.cards=arr(st.cards).map(c=>({...c,d:arr(c.d),p:arr(c.p)}));
+  st.up=arr(st.up).filter(x=>x!=null);st.logs=arr(st.logs).map(arr);
+  const dn={};const d=st.done||{};Object.keys(d).forEach(k=>{if(d[k]!=null)dn[k]=d[k]});st.done=dn;
+  ['score','wins','totals'].forEach(k=>{st[k]=st.players.map((_,i)=>arr(st[k])[i]||0)});
+  st.res=st.res||{rw:[-1],s:0};st.res.rw=arr(st.res.rw);
+  st.msg=st.msg||'';st.pending=!!st.pending;st.cfg.hint=!!st.cfg.hint;
+  st.players.forEach(p=>{p.on=!!p.on});
+  return st;
 }
 
 /* ---------- Eingaben ---------- */
+function myIndex(){return ON&&S?S.players.findIndex(p=>p.pid===ON.pid):-1}
 function request(a,i){
   if(!S)return;
-  if(!net)return act(S.cur,a,i);
-  if(net.role==='host')return act(0,a,i);
-  if(a==='flip'||a==='cont'){if(S.cur!==net.me){if(a==='flip')toast(S.players[S.cur].name+' ist dran.');return}}
-  net.conn&&net.conn.open&&net.conn.send({t:'act',a,i});
+  if(!ON){if(act(S,S.cur,a,i,Date.now()))render();return}
+  const me=myIndex();
+  if((a==='flip'||a==='cont')&&S.phase==='play'&&S.cur!==me){if(a==='flip')toast(S.players[S.cur].name+' ist dran.');return}
+  // sofort anzeigen, dann sicher in der Datenbank speichern
+  const local=JSON.parse(JSON.stringify(S));
+  if(act(local,me,a,i,now())){S=local;render()}
+  ON.ref.child('S').transaction(cur=>{
+    if(cur===null)return cur;
+    const st=norm(cur);
+    if(!act(st,me,a,i,now()))return; // nichts zu tun: abbrechen
+    return st;
+  },(err)=>{if(err)toast('Verbindung wackelt … versuche es nochmal.')},false);
 }
 document.addEventListener('click',e=>{
   if($('game').hidden||e.target.closest('.win'))return;
@@ -548,7 +584,7 @@ let builtRid=null,dlgKey=null;
 function render(){
   if(!S)return;
   if($('game').hidden)show('game');
-  const multi=S.players.length>1,mine=net?net.me:null;
+  const multi=S.players.length>1,mine=myIndex();
   if(builtRid!==S.rid){
     builtRid=S.rid;
     $('grid').classList.toggle('hint',S.cfg.hint);
@@ -560,24 +596,29 @@ function render(){
     el.setAttribute('aria-label',own!=null||up?(c.k==='t'?'Begriff: '+c.d[0]:c.k==='e'?'Beispiel: '+c.d[1]:'Definition: '+c.d[2]):'Verdeckte Karte');
     if(own!=null&&multi){const o=el.querySelector('.ok');o.style.background=PC[own];o.style.color=own===1?'#fff':'#111'}
   });
-  $('gKick').textContent=(net?'Online · ':'')+MODES[S.cfg.mode]+' · '+S.cfg.n+' Paare'+(multi?' · '+S.cfg.rounds+' Runden':'');
+  $('gKick').textContent=(ON?'Online · Lobby '+ON.code+' · ':'')+MODES[S.cfg.mode]+' · '+S.cfg.n+' Paare'+(multi?' · '+S.cfg.rounds+' Runden':'');
   $('stRound').hidden=!multi;$('stBest').hidden=multi;
   $('sRound').textContent=S.round+'/'+S.cfg.rounds;$('sPairs').textContent=S.found+'/'+S.cfg.n;$('sMoves').textContent=S.moves;
   if(!multi){let b=null;try{b=JSON.parse(store.get(bestKey(S.cfg)))}catch(e){}$('sBest').textContent=b?b.m+' Z.':'–'}
   const bd=$('board');bd.hidden=!multi;
   if(multi)bd.innerHTML=S.players.map((p,i)=>`<div class="pl${i===S.cur&&S.phase==='play'?' on':''}${p.on?'':' off'}" style="--pc:${PC[i]}"><i></i>${esc(p.name)}${i===mine?'<span class="me">Du</span>':''}<b>${S.score[i]}</b><small>★ ${S.wins[i]}</small></div>`).join('');
   let m=S.msg;
-  if(net&&S.phase==='play'){m=S.cur===mine?(S.pending?'Kein Paar. Tippe irgendwo hin, dann ist der Nächste dran.':'Du bist dran!'):m}
+  if(ON&&S.phase==='play'){
+    if(S.cur===mine)m=S.pending?'Kein Paar. Tippe irgendwo hin, dann ist der Nächste dran.':'Du bist dran!';
+    else if(!S.players[S.cur].on)m=S.players[S.cur].name+' ist offline … gleich geht’s weiter.';
+  }
   $('msg').textContent=m;
   $('log').innerHTML=S.logs.length?S.logs.map(d=>`<div class="it"><b>${esc(d[0])}</b> – ${esc(d[2])}<br><em>z. B. ${esc(d[1])}</em></div>`).join(''):'<p class="empty">Noch leer. Dreh zwei Karten um!</p>';
   renderDialog();
 }
 const dot=i=>`<i style="--pc:${PC[i]}"></i>`;
 function renderDialog(){
-  const key=S.phase==='play'?null:S.rid+S.phase+(S.players.map(p=>p.on).join());
-  if(key===dlgKey)return;dlgKey=key;
+  const key=S.phase==='play'?null:S.rid+S.phase;
+  if(key===dlgKey)return;
+  if(dlgKey==='menu'&&key===null)return;
+  dlgKey=key;
   if(!key){$('rw').classList.remove('on');return}
-  const host=!net||net.role==='host',P=S.players;let title,p,html='',acts;
+  const P=S.players;let title,p,html='',acts;
   if(S.phase==='solo'){
     title=S.moves===S.cfg.n?'Perfekt!':'Geschafft!';
     p=`${S.moves} Züge in ${fmt(S.res.s)}.`+(S.res.rec?' Neuer Rekord!':` Rekord: ${S.res.best} Züge.`);
@@ -586,182 +627,225 @@ function renderDialog(){
     const rw=S.res.rw,names=rw.map(i=>P[i].name);
     html='<h3>Runde '+S.round+'</h3><ol class="rank">'+P.map((x,i)=>i).sort((a,b)=>S.score[b]-S.score[a]).map(i=>`<li>${dot(i)}<span>${esc(P[i].name)}</span><b>${S.score[i]} Paare</b>${rw.includes(i)?'<em>+1</em>':''}</li>`).join('')+'</ol>';
     const order=P.map((x,i)=>i).sort((a,b)=>S.wins[b]-S.wins[a]||S.totals[b]-S.totals[a]),lead=S.wins[order[0]];
-    const board=`<h3>${S.phase==='final'?'Endstand':'Scoreboard'}</h3><ol class="rank">`+order.map((i,k)=>`<li class="${S.wins[i]===lead?'lead':''}">${k+1}.${dot(i)}<span>${esc(P[i].name)}</span><b>★ ${S.wins[i]}</b></li>`).join('')+'</ol>';
-    html+=board;
+    html+=`<h3>${S.phase==='final'?'Endstand':'Scoreboard'}</h3><ol class="rank">`+order.map((i,k)=>`<li class="${S.wins[i]===lead?'lead':''}">${k+1}.${dot(i)}<span>${esc(P[i].name)}</span><b>★ ${S.wins[i]}</b></li>`).join('')+'</ol>';
     if(S.phase==='roundEnd'){
       title=names.length>1?'Runde '+S.round+': Gleichstand!':'Runde '+S.round+': '+names[0]+'!';
       p=names.length>1?names.join(' und ')+' bekommen je +1.':names[0]+' bekommt +1 ★.';
-      acts=host?[['next','Weiter zu Runde '+(S.round+1)],['home',net?'Lobby schließen':'Spiel beenden']]:[['home','Lobby verlassen']];
+      acts=[['next','Weiter zu Runde '+(S.round+1)],['home',ON?'Lobby verlassen':'Spiel beenden']];
     }else{
       const best=order.filter(i=>S.wins[i]===lead&&S.totals[i]===S.totals[order[0]]);
       const champ=best.map(i=>P[i].name).join(' und ');
       title=best.length>1?'Unentschieden!':champ+' ist Champion!';
       p=best.length>1?champ+' teilen sich den Sieg.':'Stilmittel-Champion nach '+S.cfg.rounds+' Runden.';
-      acts=host?[['again','Revanche'],['home',net?'Lobby schließen':'Hauptmenü']]:[['home','Lobby verlassen']];
+      acts=[['again','Revanche'],['home',ON?'Lobby verlassen':'Hauptmenü']];
     }
-    if(!host)p+=' Warte auf den Host …';
   }
   $('rwT').textContent=title;$('rwP').textContent=p;$('rwR').innerHTML=html;
   $('rwA').innerHTML=acts.map((a,i)=>`<button class="${i?'ghost':'go'}" data-a="${a[0]}">${esc(a[1])}</button>`).join('');
-  setTimeout(()=>{if(dlgKey===key){$('rw').classList.add('on');const b=$('rwA').querySelector('button');b&&b.focus()}},500);
+  setTimeout(()=>{if(dlgKey===key){$('rw').classList.add('on');const b=$('rwA').querySelector('button');b&&b.focus()}},900);
 }
 $('rwA').addEventListener('click',e=>{
   const b=e.target.closest('[data-a]');if(!b)return;const a=b.dataset.a;
-  if(a==='stay'){$('rw').classList.remove('on');dlgKey=null;return}
-  if(a==='home'){$('rw').classList.remove('on');return leaveAll()}
+  if(a==='stay'){$('rw').classList.remove('on');dlgKey=null;S&&renderDialog();return}
   $('rw').classList.remove('on');
-  if(!net||net.role==='host')act(0,a);
+  if(a==='home')return leaveAll(true);
+  request(a);
 });
 $('menu').addEventListener('click',()=>{
   dlgKey='menu';
-  $('rwT').textContent=net?'Online-Spiel verlassen?':'Spiel verlassen?';
-  $('rwP').textContent=net&&net.role==='host'?'Die Lobby wird für alle geschlossen.':'Der aktuelle Spielstand geht verloren.';
+  $('rwT').textContent=ON?'Online-Spiel verlassen?':'Spiel verlassen?';
+  $('rwP').textContent=ON?'Die anderen können ohne dich weiterspielen.':'Der aktuelle Spielstand geht verloren.';
   $('rwR').innerHTML='';
   $('rwA').innerHTML='<button class="go" data-a="stay">Weiterspielen</button><button class="ghost" data-a="home">Verlassen</button>';
   $('rw').classList.add('on');
 });
 setInterval(()=>{
   if(!S||$('game').hidden)return;
-  const t=S.t0?Math.floor(((S.tEnd||Date.now()-clockOff)-S.t0)/1000):0;
+  const t=S.t0?Math.floor(((S.tEnd||(ON?now():Date.now()))-S.t0)/1000):0;
   $('sTime').textContent=fmt(Math.max(0,t));
-},500);
-function leaveAll(){
-  if(net){try{net.peer.destroy()}catch(e){}}
-  net=null;S=null;lobby=null;builtRid=null;dlgKey=null;clockOff=0;
-  history.replaceState(null,'',location.pathname);
-  show('home');
-}
+  if(ON)watchdog();
+},1000);
 
-/* ---------- Online: Host ---------- */
+/* ---------- Online: Lobby in der Datenbank ---------- */
 const ALPH='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-const mkCode=()=>Array.from({length:5},()=>ALPH[Math.floor(Math.random()*ALPH.length)]).join('');
+const mkCode=()=>Array.from(crypto.getRandomValues(new Uint8Array(5)),b=>ALPH[b%ALPH.length]).join('');
 const joinLink=code=>location.origin+location.pathname+'?code='+code;
-function broadcast(msg){if(!net||net.role!=='host')return;net.conns.forEach(c=>{if(c.open)try{c.send(msg)}catch(e){}})}
-function lobbyMsg(){return {t:'lobby',players:lobby.players,cfg:lobby.cfg,code:lobby.code}}
-function createLobby(tries=0){
-  const code=mkCode();
-  lobby={code,players:[{name:cfg.me.trim()}],cfg:{mode:cfg.mode,n:cfg.n,hint:cfg.hint,rounds:cfg.rounds}};
-  net={role:'host',me:0,conns:[],code};
-  let peer;
-  try{peer=new Peer(PRE+code)}catch(e){toast('Online geht gerade nicht.');return}
-  net.peer=peer;
-  peer.on('open',()=>{renderLobby();show('lobby')});
-  peer.on('error',e=>{
-    if(e.type==='unavailable-id'&&tries<4){peer.destroy();return createLobby(tries+1)}
-    if(!S){$('lErr').textContent='Verbindungsproblem: '+(e.type||'unbekannt')+'. Versuch es nochmal.'}
-  });
-  peer.on('connection',conn=>{
-    conn.on('data',d=>hostMsg(conn,d));
-    conn.on('close',()=>dropConn(conn));
-    conn.on('error',()=>dropConn(conn));
-  });
-  peer.on('disconnected',()=>{try{peer.reconnect()}catch(e){}});
-}
-function hostMsg(conn,d){
-  if(!d||typeof d!=='object')return;
-  if(d.t==='hello'){
-    if(conn.pi!=null)return;
-    const name=String(d.name||'').trim().slice(0,16)||'Gast';
-    if(S){conn.send({t:'err',m:'Das Spiel läuft schon. Warte auf die nächste Lobby.'});return setTimeout(()=>conn.close(),500)}
-    if(lobby.players.length>=4){conn.send({t:'err',m:'Die Lobby ist voll (max. 4 Spieler).'});return setTimeout(()=>conn.close(),500)}
-    conn.pi=lobby.players.length;lobby.players.push({name});net.conns.push(conn);
-    conn.send({t:'welcome',me:conn.pi});
-    broadcast(lobbyMsg());renderLobby();toast(name+' ist beigetreten');
-  }else if(d.t==='act'&&conn.pi!=null){
-    act(conn.pi,String(d.a),Number(d.i));
-  }
-}
-function dropConn(conn){
-  if(!net||net.role!=='host'||conn.pi==null||conn.gone)return;
-  conn.gone=true;
-  const pi=conn.pi;
-  if(!S){
-    const name=lobby.players[pi].name;
-    lobby.players.splice(pi,1);net.conns=net.conns.filter(c=>c!==conn);
-    net.conns.forEach(c=>{if(c.pi>pi){c.pi--;c.open&&c.send({t:'welcome',me:c.pi})}});
-    broadcast(lobbyMsg());renderLobby();toast(name+' hat die Lobby verlassen');
-  }else{
-    S.players[pi].on=false;net.conns=net.conns.filter(c=>c!==conn);
-    toast(S.players[pi].name+' hat das Spiel verlassen');
-    if(S.phase==='play'&&S.cur===pi){S.up=[];S.pending=false;S.cur=nextOn(S,pi);S.msg=S.players[S.cur].name+' ist dran.'}
-    commit();
-  }
-}
-$('lStart').addEventListener('click',()=>{
-  if(!net||net.role!=='host'||lobby.players.length<2)return;
-  S=newState(lobby.cfg,lobby.players.map(p=>p.name));S.online=true;commit();
-});
+const myPid=()=>{let p=store.get('stilmemo-pid');if(!p){p=rid(12);store.set('stilmemo-pid',p)}return p};
+const LOBBY_TTL=6*3600*1000;
 
-/* ---------- Online: Beitreten ---------- */
-function openJoin(code){
-  $('jName').value=store.get('stilmemo-name')||'';$('jCode').value=code;$('jErr').textContent='';
-  show('join');setTimeout(()=>($('jName').value?$('jCode'):$('jName')).focus(),50);
+async function createLobby(tries=0){
+  $('next').disabled=true;
+  try{
+    fb();
+    const code=mkCode(),ref=db.ref('lobbies/'+code),pid=myPid();
+    const res=await ref.child('meta').transaction(cur=>{
+      if(cur&&cur.created&&now()-cur.created<LOBBY_TTL&&cur.status!=='closed')return; // Code belegt
+      return {created:now(),status:'lobby',host:pid,cfg:{mode:cfg.mode,n:cfg.n,hint:cfg.hint,rounds:cfg.rounds}};
+    });
+    if(!res.committed){if(tries<5)return createLobby(tries+1);throw new Error('code')}
+    await ref.child('S').remove();
+    await ref.child('players/'+pid).set({name:cfg.me.trim(),order:now(),on:true});
+    enterLobby(code,pid);
+  }catch(e){
+    $('next').disabled=false;
+    const w=$('wErr');if(w)w.textContent='Keine Verbindung zum Server. Prüf dein Internet und versuch es nochmal.';
+  }
 }
-$('jBack').addEventListener('click',()=>{history.replaceState(null,'',location.pathname);show('onl')});
+function openJoin(code){
+  $('jName').value=store.get('stilmemo-name')||'';$('jCode').value=code;$('jErr').textContent='';$('jGo').disabled=false;
+  show('join');setTimeout(()=>($('jName').value?(code?$('jGo'):$('jCode')):$('jName')).focus(),50);
+}
+$('jBack').addEventListener('click',()=>{history.replaceState(null,'',location.pathname);show(canOnline?'onl':'home')});
 $('jCode').addEventListener('input',e=>{e.target.value=e.target.value.toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,5)});
-$('jGo').addEventListener('click',()=>{
+$('jGo').addEventListener('click',async()=>{
   const name=$('jName').value.trim(),code=$('jCode').value.trim().toUpperCase();
   if(!name){$('jErr').textContent='Bitte gib deinen Namen ein.';return}
   if(code.length!==5){$('jErr').textContent='Der Code hat 5 Zeichen.';return}
-  if(sandboxed){$('jErr').textContent='Online geht nur über den Spiel-Link.';return}
-  store.set('stilmemo-name',name);joinLobby(code,name);
-});
-function joinLobby(code,name){
+  if(!canOnline){$('jErr').textContent='Online ist hier nicht verfügbar.';return}
+  store.set('stilmemo-name',name);
   $('jErr').textContent='Verbinde …';$('jGo').disabled=true;
-  if(net){try{net.peer.destroy()}catch(e){}}
-  let peer;try{peer=new Peer()}catch(e){$('jErr').textContent='Online geht gerade nicht.';$('jGo').disabled=false;return}
-  net={role:'client',peer,me:null,code};
-  const fail=m=>{$('jErr').textContent=m;$('jGo').disabled=false;try{peer.destroy()}catch(e){}net=null};
-  const to=setTimeout(()=>{if(net&&net.me==null)fail('Lobby nicht gefunden. Stimmt der Code?')},10000);
-  peer.on('open',()=>{
-    const conn=peer.connect(PRE+code,{reliable:true});net.conn=conn;
-    conn.on('open',()=>conn.send({t:'hello',name}));
-    conn.on('data',d=>clientMsg(d,fail,to));
-    conn.on('close',hostGone);
+  try{
+    fb();
+    const ref=db.ref('lobbies/'+code),pid=myPid();
+    const snap=await Promise.race([ref.once('value'),new Promise((_,r)=>setTimeout(()=>r(new Error('timeout')),15000))]);
+    const L=snap.val();
+    if(!L||!L.meta||L.meta.status==='closed'||now()-L.meta.created>LOBBY_TTL)throw new Error('Diese Lobby gibt es nicht (mehr). Stimmt der Code?');
+    const players=L.players||{};
+    if(!players[pid]){
+      if(L.meta.status==='game')throw new Error('Das Spiel läuft schon. Bitte den Host um eine neue Lobby.');
+      const res=await ref.child('players').transaction(cur=>{
+        cur=cur||{};
+        if(cur[pid])return cur;
+        if(Object.keys(cur).length>=4)return;
+        cur[pid]={name,order:now(),on:true};return cur;
+      });
+      if(!res.committed)throw new Error('Die Lobby ist voll (max. 4 Spieler).');
+    }else await ref.child('players/'+pid).update({name,on:true});
+    enterLobby(code,pid);
+  }catch(e){
+    $('jGo').disabled=false;
+    $('jErr').textContent=e.message==='timeout'||!/[A-Z]/.test(e.message[0])?'Keine Verbindung zum Server. Prüf dein Internet und versuch es nochmal.':e.message;
+  }
+});
+function enterLobby(code,pid){
+  if(ON)stopOnline();
+  const ref=db.ref('lobbies/'+code);
+  ON={code,pid,ref,L:null};
+  store.set('stilmemo-last',code);
+  history.replaceState(null,'',location.pathname+'?code='+code);
+  const me=ref.child('players/'+pid+'/on');
+  ON.conn=db.ref('.info/connected');
+  ON.connCb=ON.conn.on('value',s=>{
+    if(s.val()===true){me.onDisconnect().set(false);me.set(true);$('lErr').textContent=''}
+    else if(ON&&ON.L)toast('Verbindung weg … verbinde neu');
   });
-  peer.on('error',e=>{if(e.type==='peer-unavailable')fail('Lobby nicht gefunden. Stimmt der Code?');else if(!net||net.me==null)fail('Verbindungsproblem. Versuch es nochmal.')});
+  ON.cb=ref.on('value',snap=>onLobby(snap.val()),()=>{toast('Keine Berechtigung für die Datenbank.')});
+  show('lobby');
 }
-function clientMsg(d,fail,to){
-  if(!d||typeof d!=='object'||!net)return;
-  if(d.t==='err'){clearTimeout(to);net.gone=true;fail(d.m);if(!$('join').hidden)return;show('join');return}
-  if(d.t==='welcome'){clearTimeout(to);net.me=d.me;$('jGo').disabled=false;$('jErr').textContent=''}
-  if(d.t==='lobby'){lobby=d;if(!S){renderLobby();show('lobby')}}
-  if(d.t==='state'){S=d.S;clockOff=Date.now()-d.now;render()}
+function onLobby(L){
+  if(!ON)return;
+  ON.L=L;
+  if(!L||!L.meta||L.meta.status==='closed'){const was=!!L;leaveAll(false);toast(was?'Der Host hat die Lobby geschlossen.':'Die Lobby gibt es nicht mehr.');return}
+  if(!L.players||!L.players[ON.pid]){leaveAll(false);toast('Du bist nicht mehr in der Lobby.');return}
+  if(L.meta.status==='game'&&L.S){
+    S=norm(L.S);
+    const pres=L.players||{};
+    S.players.forEach(p=>{p.on=!!(pres[p.pid]&&pres[p.pid].on)});
+    render();
+  }else{
+    if(S){S=null;builtRid=null;dlgKey=null;$('rw').classList.remove('on')}
+    renderLobby();if($('lobby').hidden)show('lobby');
+  }
 }
-function hostGone(){
-  if(!net||net.role!=='client'||net.gone)return;
-  net.gone=true;leaveAll();toast('Der Host hat die Lobby geschlossen.');
+function lobbyPlayers(){
+  const P=(ON&&ON.L&&ON.L.players)||{};
+  return Object.keys(P).map(pid=>({pid,...P[pid]})).sort((a,b)=>a.order-b.order);
 }
-
-/* ---------- Lobby-Ansicht ---------- */
+const isHost=()=>ON&&ON.L&&ON.L.meta&&ON.L.meta.host===ON.pid;
 function renderLobby(){
-  if(!lobby)return;
-  const host=net&&net.role==='host',c=lobby.cfg,link=joinLink(lobby.code);
-  $('lCode').textContent=lobby.code;
+  if(!ON||!ON.L)return;
+  const L=ON.L,c=L.meta.cfg,link=joinLink(ON.code),ps=lobbyPlayers(),host=isHost();
+  $('lCode').textContent=ON.code;
   $('lSum').textContent=MODES[c.mode]+' · '+c.n+' Paare · '+c.rounds+' Runden · Farbhilfe '+(c.hint?'sofort':'bei Treffer');
-  try{const qr=qrcode(0,'M');qr.addData(link);qr.make();$('lQr').innerHTML=qr.createSvgTag({cellSize:4,margin:1,scalable:true})}catch(e){$('lQr').textContent=''}
-  const rows=lobby.players.map((p,i)=>`<div class="pli" style="--pc:${PC[i]}"><i></i><span>${esc(p.name)}</span>${i===0?'<em class="h">Host</em>':''}${net&&i===net.me?'<em>Du</em>':''}</div>`);
-  for(let i=lobby.players.length;i<4;i++)rows.push('<div class="pli empty"><i></i><span>Freier Platz</span></div>');
+  if($('lQr').dataset.link!==link){try{const qr=qrcode(0,'M');qr.addData(link);qr.make();$('lQr').innerHTML=qr.createSvgTag({cellSize:4,margin:1,scalable:true});$('lQr').dataset.link=link}catch(e){$('lQr').textContent=''}}
+  const rows=ps.map((p,i)=>`<div class="pli${p.on?'':' off'}" style="--pc:${PC[i]}"><i></i><span>${esc(p.name)}${p.on?'':' (offline)'}</span>${p.pid===L.meta.host?'<em class="h">Host</em>':''}${p.pid===ON.pid?'<em>Du</em>':''}</div>`);
+  for(let i=ps.length;i<4;i++)rows.push('<div class="pli empty"><i></i><span>Freier Platz</span></div>');
   $('lPlayers').innerHTML=rows.join('');
+  const ready=ps.filter(p=>p.on).length;
   $('lStart').hidden=!host;$('lWait').hidden=host;
-  $('lStart').disabled=lobby.players.length<2;
-  $('lStart').textContent=lobby.players.length<2?'Warte auf Mitspieler …':'Spiel starten ('+lobby.players.length+' Spieler)';
-  $('lErr').textContent='';
+  $('lStart').disabled=ready<2;
+  $('lStart').textContent=ready<2?'Warte auf Mitspieler …':'Spiel starten ('+ready+' Spieler)';
 }
+$('lStart').addEventListener('click',async()=>{
+  if(!isHost())return;
+  const ps=lobbyPlayers().filter(p=>p.on);if(ps.length<2)return;
+  $('lStart').disabled=true;
+  try{
+    const st=newMatch(ON.L.meta.cfg,ps.map(p=>({name:p.name,pid:p.pid})),now());
+    await ON.ref.update({S:st,'meta/status':'game'});
+  }catch(e){$('lErr').textContent='Konnte nicht starten. Versuch es nochmal.';$('lStart').disabled=false}
+});
+// Wenn jemand offline ist oder ewig nicht weitertippt, macht irgendein anderer Spieler weiter
+let wdBusy=false;
+function watchdog(){
+  if(!S||S.phase!=='play'||wdBusy)return;
+  const curOff=!S.players[S.cur].on,stuck=S.pending&&S.pendAt&&now()-S.pendAt>12000;
+  if(!curOff&&!stuck)return;
+  if(curOff){ON.offSince=ON.offSince||Date.now();if(Date.now()-ON.offSince<6000)return}
+  ON.offSince=0;wdBusy=true;
+  const pres=(ON.L&&ON.L.players)||{};
+  ON.ref.child('S').transaction(cur=>{
+    if(cur===null)return cur;
+    const st=norm(cur);st.players.forEach(p=>{p.on=!!(pres[p.pid]&&pres[p.pid].on)});
+    if(!act(st,-1,'skip',0,now()))return;
+    return st;
+  },()=>{wdBusy=false},false);
+}
+function stopOnline(){
+  if(!ON)return;
+  try{ON.ref.off('value',ON.cb)}catch(e){}
+  try{ON.conn.off('value',ON.connCb)}catch(e){}
+}
+async function leaveAll(byUser){
+  const o=ON;
+  if(o){
+    stopOnline();
+    if(byUser){
+      try{
+        const me=o.ref.child('players/'+o.pid);
+        me.child('on').onDisconnect().cancel();
+        if(o.L&&o.L.meta&&o.L.meta.host===o.pid&&o.L.meta.status!=='game')await o.ref.child('meta/status').set('closed');
+        else if(o.L&&o.L.meta&&o.L.meta.status==='game')await me.child('on').set(false);
+        else await me.remove();
+      }catch(e){}
+      store.del('stilmemo-last');
+    }
+  }
+  ON=null;S=null;builtRid=null;dlgKey=null;
+  $('rw').classList.remove('on');
+  history.replaceState(null,'',location.pathname);
+  show('home');
+}
+$('lLeave').addEventListener('click',()=>leaveAll(true));
 async function copy(t,ok){
   try{await navigator.clipboard.writeText(t);toast(ok)}
   catch(e){const i=document.createElement('input');i.value=t;document.body.appendChild(i);i.select();try{document.execCommand('copy');toast(ok)}catch(x){toast(t)}i.remove()}
 }
-$('cpLink').addEventListener('click',()=>lobby&&copy(joinLink(lobby.code),'Link kopiert!'));
-$('cpCode').addEventListener('click',()=>lobby&&copy(lobby.code,'Code kopiert!'));
-$('lLeave').addEventListener('click',leaveAll);
-window.addEventListener('beforeunload',()=>{if(net)try{net.peer.destroy()}catch(e){}});
+$('cpLink').addEventListener('click',()=>ON&&copy(joinLink(ON.code),'Link kopiert!'));
+$('cpCode').addEventListener('click',()=>ON&&copy(ON.code,'Code kopiert!'));
+// Zurück in die App: sofort neu verbinden
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&db){try{firebase.database().goOnline()}catch(e){}}});
 
 /* ---------- Hilfe & Start ---------- */
 document.querySelectorAll('[data-help]').forEach(b=>b.addEventListener('click',()=>{$('hm').classList.add('on');$('doneH').focus()}));
 $('doneH').addEventListener('click',()=>$('hm').classList.remove('on'));
-const qc=new URLSearchParams(location.search).get('code');
-if(qc&&!sandboxed)openJoin(qc.toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,5));
+const qc=(new URLSearchParams(location.search).get('code')||'').toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,5);
+if(qc&&canOnline){
+  // schon in dieser Lobby gewesen (z. B. Seite neu geladen)? Dann direkt wieder rein.
+  if(store.get('stilmemo-last')===qc){
+    fb();db.ref('lobbies/'+qc+'/players/'+myPid()).once('value').then(s=>{if(s.val())enterLobby(qc,myPid());else openJoin(qc)}).catch(()=>openJoin(qc));
+  }else openJoin(qc);
+}
 }
 </script>
 </body>

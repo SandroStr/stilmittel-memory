@@ -9,7 +9,7 @@ Ein Memory-Spiel zum Lernen der rhetorischen Stilmittel (Deutsch). Du musst jewe
 - 3 Schwierigkeitsstufen: Normal, Schwer, Profi
 - 6 bis 15 Paare
 - Farbhilfe: Paare haben dieselbe Farbe und dasselbe Symbol
-- Bis zu 4 Spieler an einem Gerät
+- 2 Spieler an einem Gerät
 - Online-Multiplayer mit Lobby-Code, QR-Code und Einladungslink
 - 3, 5 oder 7 Runden mit Scoreboard, Champion am Ende
 
@@ -19,4 +19,4 @@ Der Host geht auf **Online spielen → Lobby erstellen** und wählt die Einstell
 - über den QR-Code
 - über den 5-stelligen Code unter **Beitreten**
 
-Die Verbindung läuft direkt zwischen den Geräten (WebRTC über PeerJS). Ein eigener Server ist nicht nötig.
+Die Lobby läuft über eine Firebase Realtime Database. Deshalb funktioniert sie auf jedem Gerät, egal ob iPhone, Android, Mac oder PC, im WLAN und mit Mobildaten. Wer die Seite neu lädt oder kurz die App wechselt, kommt automatisch wieder ins Spiel. Ist ein Spieler offline, wird er übersprungen.
